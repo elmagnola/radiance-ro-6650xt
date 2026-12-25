@@ -337,6 +337,19 @@ static const RadConstraint cGatedHadQuantI8g128[] = {
     C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid"),
 };
 
+/* The MTP draft block's fused gate_up + silu + FWHT-128 + int8 quantiser over the dense IQR
+ * grid the layout hook decodes at load. */
+/* mtp_enter's E4M3 fc rows: Qwen4-Exp's draft head (n 2048, hc 4). */
+static const RadConstraint cMtpEnterE4m3[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_LE("n", 5734), C_GE("hc", 2), C_LE("hc", 4),
+    C_IN("dtype", "bf16"), C_IN("fc", "e4m3"),
+};
+
+static const RadConstraint cGemmGatedIqr128[] = {
+    C_GE("M", 1), C_LE("M", 16), C_EQ("group", 128), C_DIV("N", 256),
+    C_DIV("K", 128), C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
+};
+
 /* The fused decode step -- the convolution, the recurrence and (for the `_had` op) the rotated
  * int8 codes -- at the geometry the model declares: head 128, conv width 4, and a step of at most
  * eight tokens a sequence, which is what the LDS window and the eight-token staging are built
@@ -431,8 +444,35 @@ static const RadKernelInfo kKernels[] = {
                    "i8 a and i8 b codes, f32 a_scale per (row, 128 of K), bf16 b_scale per (row, "
                    "128 of K) -> bf16 y; libref's bytes in both arms",
                    R2D_PRIO, cGemmIq8r128,
-                   r2d_rad_gemm_i8a8h_g128, nullptr, nullptr, nullptr,
+                   r2d_rad_gemm_i8a8h_g128, nullptr,
+                   r2d_rad_layout_iqr_i8, r2d_rad_relayout_iqr_i8,
                    r2d_shape_gemm_i8a8h, nullptr),
+
+    ROW_DEV_NOTUNE("r2d_mtp_enter_e4m3", "mtp_enter", "norm",
+                   "RDNA2 VALU MTP head entry: grouped RMS norms, E4M3 fc_h/fc_e rows with "
+                   "f32 scales per 128 columns in the row tail, bf16 output",
+                   "M any, n a multiple of 128 up to 5734, hc 2..4, dtype=bf16, fc=e4m3",
+                   "bf16 h [M, hc*n] and e [M, n], f32 w_h/w_e, E4M3 fc_h/fc_e [n, n] -> "
+                   "bf16 x [M, hc*n]",
+                   R2D_PRIO, cMtpEnterE4m3,
+                   r2d_rad_mtp_enter, r2d_rad_mtp_enter_scratch,
+                   r2d_rad_layout_mtp_e4m3, r2d_rad_relayout_mtp_e4m3,
+                   r2d_shape_mtp_enter, r2d_rad_unrelayout_mtp_e4m3),
+
+    /* The MTP draft block's gated shared-expert projection: dense IQR trellis decoded at load
+     * to the group-128 int8 grid, then silu(gate)*up rotated and quantised at group 128. */
+    ROW_DEV_NOTUNE("r2d_gemm_i8a8h_gated_g128", "gemm_nt_q_gated", "gemm",
+                   "RDNA2 wave32 gated int8 GEMM at group 128 with gated_had_quant_i8g's "
+                   "128-wide rotation and per-128 int8 quantiser in the epilogue",
+                   "dtype=i8a8h, group=128, act=silu, M 1..16, N a multiple of 256, K a "
+                   "multiple of 128",
+                   "i8 a, f32 a_scale per 128 of K, i8 gate_up weight, bf16 b_scale per 128 of K "
+                   "-> int8 rotated codes [M, N/2], f32 scale per (row, 128 columns), optional "
+                   "bf16 unrotated product",
+                   R2D_PRIO, cGemmGatedIqr128,
+                   r2d_rad_gemm_i8a8h_gated_g128, nullptr,
+                   r2d_rad_layout_iqr_i8, r2d_rad_relayout_iqr_i8,
+                   r2d_shape_gemm_nt_q_gated, nullptr),
 
     ROW_DEV("r2d_gemm_bias_bf16", "gemm_nt_bias", "gemm",
             "RDNA2 wave32 biased bf16 GEMM: the tile of r2d_tile64.h, with the bias, the "
@@ -730,6 +770,19 @@ static const RadKernelInfo kKernels[] = {
                    "as the anchor fold, plus i8 o_q [tokens, n_head_v * head_v] and f32 o_scale "
                    "[tokens, n_head_v / 2]",
                    R2D_PRIO + 10, cGdnConvRecurrentWideAnchor,
+                   r2d_rad_gdn_conv_recurrent_update_had, r2d_rad_gdn_conv_recurrent_scratch,
+                   nullptr, nullptr, r2d_shape_gdn_conv_recurrent_had, nullptr,
+                   r2d_fuse_gdn_conv_recurrent_update_had),
+
+    ROW_DEV_NOTUNE("r2d_gdn_conv_recurrent_update_had_k128_v128_anchor",
+                   "gdn_conv_recurrent_update_had", "gdn",
+                   "the anchor fold with the 128-wide rotated int8 epilogue: one scale a "
+                   "(token, value head), quantised where the output was just written",
+                   "head_k 128, head_v 128, conv_width 4, q_len 1..8, state_form anchor, "
+                   "group absent or 128; the codes are had_quant_act_i8g's over o",
+                   "as the anchor fold, plus i8 o_q [tokens, n_head_v * head_v] and f32 o_scale "
+                   "[tokens, n_head_v]",
+                   R2D_PRIO, cGdnConvRecurrentAnchor,
                    r2d_rad_gdn_conv_recurrent_update_had, r2d_rad_gdn_conv_recurrent_scratch,
                    nullptr, nullptr, r2d_shape_gdn_conv_recurrent_had, nullptr,
                    r2d_fuse_gdn_conv_recurrent_update_had),

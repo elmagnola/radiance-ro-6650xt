@@ -627,6 +627,7 @@ void test_moe_iqr(const KernelPlugin& r2d) {
         { 5, 16, 128,  8, 8, 16, 2048,  512, 2048,  512, 1, 128, true,  true,  0, 0, "iqr_b5_l16_qwen4_dn_mt4" },
         { 6, 16, 256, 32, 4,  4,  256,  512,  256,  512, 1, 128, false, true,  0, 0, "iqr_b6_l16_run256_mt16" },
         { 4, 16, 128,  8, 4,  6,  256,  256,  128,  256, 2, 128, false, false, 7, 5, "iqr_epsplit_off0_tail" },
+        { 4, 16, 128,  2, 4,  9,  256,  256,  128,  128, 2, 128, true,  false, 2, 2, "iqr_epsplit_mt1_empty_runs" },
     };
 
     const int sel_w[3] = { 0, 1, 2 };

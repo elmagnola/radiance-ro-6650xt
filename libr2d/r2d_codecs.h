@@ -166,7 +166,7 @@ R2D_HD uint32_t f16x2_pack(float lo, float hi) {
  * that uses it says so in its `computes` text. */
 R2D_HD float dot2_f16x2(uint32_t a, uint32_t b, float acc) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    typedef __fp16 v2h __attribute__((ext_vector_type(2)));
+    typedef _Float16 v2h __attribute__((ext_vector_type(2)));
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(v2h, a), __builtin_bit_cast(v2h, b), acc,
                                   false);
 #else

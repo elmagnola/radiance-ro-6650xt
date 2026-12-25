@@ -3,8 +3,8 @@
  * kernelcommon/rad_gpu_iqr.h says where the bytes are; this header is the part of the decode a
  * libr2d lane does, and it compiles as host C++ as well as device code. It uses no AMDGCN builtin
  * that does not have a plain C++ spelling in the same expression: what is left under
- * __HIP_DEVICE_COMPILE__ is the address-space qualifier on the loads and v_dot4_i32_i8, which
- * r2d_codecs.h already spells both ways.
+ * __HIP_DEVICE_COMPILE__ is the global address-space qualifier, v_alignbit_b32 and the int8 dot
+ * product (r2d_codecs.h also spells the latter both ways).
  *
  * ================================================================ what a lane needs
  *
@@ -13,7 +13,7 @@
  * each, so lane kl of the group needs weight columns 128 kb + 16 kl .. + 15 of its row.
  *
  * In the stored unit those sixteen columns of one row are not contiguous. A unit is 32 lane
- * segments of 64 code bits each: segment l holds columns 4l .. 4l + 3 of the tile's sixteen rows,
+ * segments of 64 codes each: segment l holds columns 4l .. 4l + 3 of the tile's sixteen rows,
  * and within a segment column e is a stream of that row tile's sixteen codes bottom-up (row 15
  * first, row 0 last) followed by the first codes of the same column in the unit above (the tile
  * before it in the row dimension, or its run's last tile at a run's first: the trellis is
@@ -22,9 +22,8 @@
 
  *     bit offset of row R of column e  =  e * 16B + (15 - R) * B
  *
- * where a state is L = 16 bits from there, its own code lowest. That window leaves the segment for
- * e = 3 and the last rows only -- the segment is 64B bits and the window starts at 48B + (15-R)B --
- * and then its tail is the continuation bits, which is why the unit above is a parameter.
+ * where a state is L bits from there, its own code lowest. For the rows whose state leaves the
+ * column's 16B bits, its tail comes from the same column in the continuation unit.
  *
  * ================================================================ the value
  *
@@ -69,10 +68,8 @@ using namespace rad_gpu_iqr;
 
 /* ---- the four things a device has and a host does not ------------------------------------- */
 
-/* A dword / a dword pair of the weight, read through the global address space on the card (the
- * qualifier is what makes an `s_load` with a base and a lane offset rather than a flat access; the
- * buffers are 256-byte aligned and every offset below is a whole 8 bytes, so the pair is one
- * 64-bit load). */
+/* Global rather than flat loads on the card. The weight plane is 256-byte aligned and
+ * the pair is read at an 8-byte boundary. */
 R2D_IQR_DEC_HD uint32_t ld32(const uint32_t* p) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return *(const __attribute__((address_space(1))) uint32_t*)p;
@@ -91,12 +88,8 @@ R2D_IQR_DEC_HD void ld64(const uint32_t* p, uint32_t* lo, uint32_t* hi) {
     *hi = (uint32_t)(v >> 32);
 }
 
-/* The low 24 bits of each factor, the full product mod 2^32. Not `__umul24`: gfx103x has no
- * v_mul_u24 (it was an SI/CI instruction) and this clang has no amdgcn builtin for it, so the
- * masking is the operation -- and it is the host's own spelling byte for byte
- * (kernelcommon/rad_iqr_layout.h's mad_value), which is what the layout hook checks the stored
- * table against at load. A state is below 2^16 and A below 2^24, so nothing above bit 31 exists to
- * lose. */
+/* Match the layout hook's tcq_code=mad hash: only the low 24 bits of the factors
+ * participate and unsigned overflow supplies the reduction modulo 2^32. */
 R2D_IQR_DEC_HD uint32_t mul24(uint32_t a, uint32_t b) {
     return (a & 0xFFFFFFu) * (b & 0xFFFFFFu);
 }
@@ -112,7 +105,11 @@ R2D_IQR_DEC_HD int mad_value(uint32_t st, uint32_t mul, uint32_t inc) {
 
 /* (hi:lo) >> s, s in 0 .. 31: v_alignbit_b32. */
 R2D_IQR_DEC_HD uint32_t funnel(uint32_t hi, uint32_t lo, uint32_t s) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_alignbit(hi, lo, s);
+#else
     return s ? ((lo >> s) | (hi << (32u - s))) : lo;
+#endif
 }
 
 /* `n` <= 32 bits of a little-endian dword stream from bit `o`, n and the unrolled index constant. */
@@ -169,6 +166,31 @@ R2D_IQR_UNROLL
                 (((uint32_t)v[2] & 0xFFu) << 16) | (((uint32_t)v[3] & 0xFFu) << 24);
     }
     static_assert(EB == 32u * ND && SB * 8u == EB, "a segment is its own bit count");
+}
+
+/* Four-bit columns are aligned dword pairs. Select the two sources once per row, before
+ * issuing any loads, so the compiler needn't serialize the host reads behind per-column
+ * branches. At q=8..12 the low dword holds the whole window, so the high one is immaterial. */
+R2D_IQR_DEC_HD void row_dwords_u4(const uint8_t* unit, const uint8_t* up, uint32_t seg0,
+                                uint32_t row, uint32_t mul, uint32_t inc, uint32_t (&bw)[4]) {
+    const uint32_t q = 15u - row;
+    const uint32_t shift = (q & 7u) * 4u;
+    const auto* cur = (const uint32_t*)unit;
+    const auto* hi = (const uint32_t*)(q > 12u ? up : unit + 4u);
+R2D_IQR_UNROLL
+    for (uint32_t s = 0; s < 4; ++s) {
+        const size_t word = (size_t)(seg0 + s) * 8u;
+        uint32_t packed = 0;
+R2D_IQR_UNROLL
+        for (uint32_t e = 0; e < 4; ++e) {
+            const size_t i = word + 2u * e;
+            uint32_t d0, d1;
+            ld64(cur + i, &d0, &d1);
+            const uint32_t st = funnel(ld32(hi + i), q >= 8u ? d1 : d0, shift) & 0xFFFFu;
+            packed |= ((uint32_t)mad_value(st, mul, inc) & 0xFFu) << (8u * e);
+        }
+        bw[s] = packed;
+    }
 }
 
 }  /* namespace r2d_iqr_dev */

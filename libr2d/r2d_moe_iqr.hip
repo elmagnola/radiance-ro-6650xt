@@ -59,9 +59,9 @@
  * reads are exactly the columns it writes. Every lane group of eight lanes owns one output column;
  * the group's eight lanes split the block's 128 codes into 16 each, one block closes per step, and
  * the eight partial sums (exact integers) are the block's sub-sum. The segment's activation rows
- * ride along in LDS, so one weight dword serves every row of it. The run map is r2d_moe.h's
- * `moe_tile_of`, one definition for the bf16 and the int8 grouped GEMMs and this one: a zero-length
- * run costs zero tiles, which is what the tail's upper-bound dispatch is built on.
+ * ride along in LDS, so one weight dword serves every row of it. At MT=1 the tile index is
+ * already the sorted row, so launch exactly T tiles along x and find the owner by binary search.
+ * Taller tiles use r2d_moe.h's `moe_tile_of` and its upper-bound launch.
  *
  * What differs is only where a lane's sixteen weight bytes come from. An int8 expert has them at one
  * address in its row; a trellis expert has them at a bit offset of four lane segments of a unit
@@ -95,8 +95,7 @@
  *   K % 128, K % a_group, N % 16        a whole unit, a whole activation scale group, a whole 16-row
  *   N % run, N % parts                  tile, a whole trellis run (tail-biting: a run is what the
  *                                       continuation wraps over), a whole part.
- *   n_expert > 512                      every block pays the scan over the experts, so the scan is
- *                                       bounded here rather than at 65536.
+ *   n_expert > 512                      taller tiles scan the experts, so bound that scan.
  *   gridDim.y > 65535                   output column tiles (ceil(N / 32)), checked before launch;
  *                                       segment tiles ride on gridDim.x (31-bit).
  *   a stacked weight table              only the pointer table the engine builds (stride[0] == 0).
@@ -170,9 +169,14 @@ __global__ __launch_bounds__(kSegThreads) void moe_iqr_seg_kernel(
     constexpr uint32_t UB  = (uint32_t)rad_gpu_iqr::unit_bytes(ff);   /* bytes a 16-row x 128 unit */
 
     uint32_t e = 0, r0 = 0, re = 0;
-    if (!moe_tile_of((uint32_t)blockIdx.x, off, (uint32_t)n_expert, (uint32_t)T, (uint32_t)MT,
-                     &e, &r0, &re))
+    if constexpr (MT == 1) {
+        r0 = blockIdx.x;
+        re = r0 + 1;
+        if (!r2d_moe::moe_row_of(r0, off, (uint32_t)n_expert, &e)) return;
+    } else if (!moe_tile_of((uint32_t)blockIdx.x, off, (uint32_t)n_expert, (uint32_t)T, (uint32_t)MT,
+                            &e, &r0, &re)) {
         return;
+    }
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & (kWave - 1);
@@ -280,7 +284,10 @@ __global__ __launch_bounds__(kSegThreads) void moe_iqr_seg_kernel(
             uint32_t bw[4] = { 0u, 0u, 0u, 0u };
             const uint8_t* __restrict__ unit = Wp + (size_t)(rt * nkb + g) * UB;
             const uint8_t* __restrict__ up   = Wp + (size_t)(rp * nkb + g) * UB;
-            row_dwords<F::B, F::L>(unit, up, 4u * (uint32_t)kl, rw, mul, inc, bw);
+            if constexpr (F::B == 4 && F::L == 16)
+                r2d_iqr_dev::row_dwords_u4(unit, up, 4u * (uint32_t)kl, rw, mul, inc, bw);
+            else
+                row_dwords<F::B, F::L>(unit, up, 4u * (uint32_t)kl, rw, mul, inc, bw);
             if constexpr (MT == 1) {
                 const int k = k0 + kl * 16;
                 uint32_t aw[4] = { 0u, 0u, 0u, 0u };
@@ -405,8 +412,7 @@ extern "C" int r2d_rad_moe_gemm_iqr(const RadArgs* a, RadStream stream) {
     if (N0 < 1 || K0 < 1 || N1 < 1 || K1 < 1 || parts < 1 || n_expert < 1 || top_k < 1)
         return R2D_NO(RAD_E_SHAPE);
     if (ag != kGRP && ag != 2 * kGRP) return R2D_NO(RAD_E_UNSUPPORTED);
-    /* Every block pays moe_tile_of's scan over the experts, and the launch's upper-bound grid is a
-     * block an expert (its y axis is sixteen bits wide). */
+    /* Limit the per-block scan and upper-bound grid used by MT > 1. */
     if (n_expert > 512) return R2D_NO(RAD_E_UNSUPPORTED);
 
     const long long N = N0 > N1 ? N0 : N1;
@@ -486,7 +492,7 @@ extern "C" int r2d_rad_moe_gemm_iqr(const RadArgs* a, RadStream stream) {
     const int32_t  a_shift = (ag == 2 * kGRP) ? 1 : 0;
     const uint32_t parts_u = (uint32_t)parts;
     const long long ny = (N + kSlots - 1) / kSlots;
-    const long long nx = (T + mtk - 1) / mtk + n_expert + 1;
+    const long long nx = mtk == 1 ? T : (T + mtk - 1) / mtk + n_expert + 1;
     if (ny > 65535LL || nx > 0x7fffffffLL) return R2D_NO(RAD_E_SHAPE);
     const dim3 grid((unsigned)nx, (unsigned)ny);
     const dim3 block((unsigned)kSegThreads);

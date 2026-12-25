@@ -61,6 +61,26 @@ __device__ __forceinline__ bool moe_tile_of(uint32_t j, const int32_t* __restric
     return false;
 }
 
+/* At height one the tile index is the sorted row itself. The router publishes monotone
+ * offsets, including repeated offsets for empty runs; find the first end strictly above j. */
+__device__ __forceinline__ bool moe_row_of(uint32_t j, const int32_t* __restrict__ off,
+                                          uint32_t n_expert, uint32_t* e_out) {
+    const int32_t row = (int32_t)j;
+    if (row < off[0]) return false;  /* earlier cohort: do not touch its outputs */
+    if (row >= off[n_expert]) {
+        *e_out = UINT32_MAX;         /* dropped slots at the tail */
+        return true;
+    }
+    uint32_t lo = 0, hi = n_expert;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        if (row < off[mid + 1]) hi = mid;
+        else                   lo = mid + 1;
+    }
+    *e_out = lo;
+    return true;
+}
+
 }  /* namespace r2d_moe */
 
 #endif /* R2D_MOE_H */

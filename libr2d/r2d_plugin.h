@@ -15,11 +15,30 @@ int r2d_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 /* --- the w8a8 trunk GEMM (r2d_gemm_i8a8h.hip, r2d_layout.cpp) --- */
 int r2d_rad_gemm_i8a8h(const RadArgs*, RadStream);
 int r2d_rad_gemm_i8a8h_g128(const RadArgs*, RadStream);
+int r2d_rad_gemm_i8a8h_gated_g128(const RadArgs*, RadStream);
 int r2d_shape_gemm_i8a8h(const RadParam*, int, int, RadOpdDesc*);
+int r2d_shape_gemm_nt_q_gated(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_layout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
                         const RadTensor*, int, RadLayout*);
 int r2d_rad_relayout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
                           const RadTensor*, int, void*, int64_t);
+/* dense IQR trellis weights (the trunk's 5-bit linears, the MTP layer's) decoded at load into the
+ * plain int8 grid this row's group-128 kernel reads: r2d_iqr_layout.cpp's r2d_rad_layout_iqr_i8. */
+int r2d_rad_layout_iqr_i8(const RadParam*, int, int, const RadEncoding*, const int*,
+                          const RadTensor*, int, RadLayout*);
+int r2d_rad_relayout_iqr_i8(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const RadTensor*, int, void*, int64_t);
+
+/* --- the MTP head entry (r2d_mtp.hip, r2d_mtp_layout.cpp) --- */
+int r2d_rad_mtp_enter(const RadArgs*, RadStream);
+int64_t r2d_rad_mtp_enter_scratch(const RadArgs*);
+int r2d_shape_mtp_enter(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_layout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const RadTensor*, int, RadLayout*);
+int r2d_rad_relayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*,
+                              const RadTensor*, int, void*, int64_t);
+int r2d_rad_unrelayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*,
+                                const void*, int64_t, const RadTensor*, int);
 
 /* --- the biased GEMM the vision tower is built from (r2d_gemm_bias_bf16.hip) --- */
 int r2d_rad_gemm_nt_bias(const RadArgs*, RadStream);

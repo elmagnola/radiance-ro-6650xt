@@ -42,3 +42,148 @@
 #define RAD_IQR_HALO_EMBED_CHECK 0
 
 #include "../kernelcommon/rad_iqr_layout.h"
+
+/* ============================================================ dense IQR linears -> int8 grid
+ *
+ * The dense rows (r2d_gemm_i8a8h.hip's group-128 arm) read plain int8 codes with one bf16 scale per
+ * (row, 128 of K). A dense weight stored as an IQR computed trellis (codes=uB tcq=16 tcq_code=mad
+ * block=1x* scale=f32|bf16 transform=fwht128, the trunk's 5-bit linears and the MTP layer's) is
+ * decoded here once at load into exactly that grid: each code's tail-biting state gives its mad
+ * value (an int8), and the row's scale times the 128-K block's factor is rounded once to bf16.
+ * That is the same int8 grid IQ8R's g128 row reads, so no device kernel is added for the form.
+ *
+ * Plain int8 weights (affine, codes + bf16 scale) answer RAD_E_UNSUPPORTED, the "as stored" of a
+ * hookless row: weight_refusal admits that when one plane is selected, which is the plain form's
+ * selection (codes, scale), and refuses the trellis's 3 + 2 planes without this hook.
+ */
+namespace {
+
+enum { kDenseB = 2, kDenseScale = 3 };
+
+struct DenseIqr {
+    Form f;
+    Geom g;
+    int64_t entries;
+    Planes v;
+    uint32_t coeff[2];
+    long long nkb;
+};
+
+int dense_iqr_view(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                   const RadTensor* pl, int n, DenseIqr* o) {
+    if (!o || (operand != kDenseB && operand != kDenseScale)) return RAD_E_UNSUPPORTED;
+    if (!enc || !rad_enc_is(enc, "trellis")) return RAD_E_UNSUPPORTED;
+    const char* d = r2d_pgets(p, n_p, "dtype");
+    if (!d || std::strcmp(d, "i8a8h") != 0) return RAD_E_UNSUPPORTED;
+    const int rc = geom(p, n_p, &o->g);
+    if (rc != RAD_OK) return rc;
+    if (!classify(enc, "fwht128", &o->f, &o->entries)) return RAD_E_DTYPE;
+    const Form& f = o->f;
+    if (f.kind != kTrellisMad || f.lrb != 0) return RAD_E_DTYPE;
+    if (f.scale != kRowF32 && f.scale != kBf16) return RAD_E_DTYPE;
+    if (o->g.N % ((long long)1 << f.lrun)) return RAD_E_SHAPE;
+    if (!planes_of(enc, sel, pl, n, &o->v)) return RAD_E_SHAPE;
+    o->nkb = o->g.K / 128;
+    if (operand == kDenseB) {
+        /* the weight view's planes: codes, trellis, trellis.mad */
+        if (!o->v.codes || !o->v.mad || o->v.scale || o->v.colf) return RAD_E_SHAPE;
+        if (!r2d_enc::dims(*o->v.codes, o->g.N, o->g.K)) return RAD_E_SHAPE;
+        return RAD_OK;
+    }
+    /* the scale view's planes: scale (and scale.col for the row-f32 form) */
+    if (!o->v.scale || o->v.codes || o->v.mad || o->v.scale2) return RAD_E_SHAPE;
+    if ((f.scale == kRowF32) != (o->v.colf != nullptr)) return RAD_E_SHAPE;
+    if (f.scale == kRowF32 && !r2d_enc::dims(*o->v.scale, o->g.N, 1)) return RAD_E_SHAPE;
+    if (f.scale == kBf16 && !r2d_enc::dims(*o->v.scale, o->g.N, o->nkb)) return RAD_E_SHAPE;
+    return RAD_OK;
+}
+
+/* One row's K codes decoded: state at (r, c) holds code(r, c) lowest, then code(r-1, c), ...,
+ * wrapping within the row's trellis run (tests/r2d_moe_device_test.cpp's scalar reference). */
+void dense_decode_row(const DenseIqr& o, long long r, int8_t* out) {
+    const Form& f = o.f;
+    const int B = (int)f.bits, L = (int)f.L;
+    const uint32_t mask = (1u << L) - 1u;
+    const long long run = 1ll << f.lrun, r0 = (r / run) * run;
+    const int tail = (L - 1) / B + 1;
+    const uint8_t* rows[16];
+    for (int s = 0; s < tail; ++s) {
+        long long rr = r - s;
+        if (rr < r0) rr += run;
+        rows[s] = r2d_enc::row(*o.v.codes, rr);
+    }
+    for (long long c = 0; c < o.g.K; ++c) {
+        uint32_t st = 0;
+        int bit = 0;
+        for (int s = 0; s < tail && bit < L; ++s, bit += B)
+            st |= rad_load_bits(rows[s], B, c) << bit;
+        out[c] = (int8_t)mad_value(st & mask, o.coeff[0], o.coeff[1]);
+    }
+}
+
+}  /* namespace */
+
+extern "C" int r2d_rad_layout_iqr_i8(const RadParam* p, int n_p, int operand,
+                                     const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                     int n, RadLayout* out) {
+    if (!out) return RAD_E_INVAL;
+    DenseIqr o;
+    const int rc = dense_iqr_view(p, n_p, operand, enc, sel, pl, n, &o);
+    if (rc != RAD_OK) return rc;
+    std::memset(out, 0, sizeof(*out));
+    if (operand == kDenseB) {
+        out->tag = "r2d.iqr.i8";
+        out->dtype = RAD_I8;
+        out->rank = 2;
+        out->shape[0] = o.g.N;
+        out->shape[1] = o.g.K;
+        out->align = 16;
+        out->bytes = o.g.N * o.g.K;
+    } else {
+        out->tag = "r2d.iqr.i8s";
+        out->dtype = RAD_BF16;
+        out->rank = 2;
+        out->shape[0] = o.g.N;
+        out->shape[1] = o.nkb;
+        out->align = 2;
+        out->bytes = o.g.N * o.nkb * 2;
+    }
+    return RAD_OK;
+}
+
+extern "C" int r2d_rad_relayout_iqr_i8(const RadParam* p, int n_p, int operand,
+                                       const RadEncoding* enc, const int* sel,
+                                       const RadTensor* pl, int n, void* dst, int64_t dst_bytes) {
+    DenseIqr o;
+    const int rc = dense_iqr_view(p, n_p, operand, enc, sel, pl, n, &o);
+    if (rc != RAD_OK) return rc;
+    if (!dst) return RAD_E_INVAL;
+    if (operand == kDenseB) {
+        if (dst_bytes != o.g.N * o.g.K) return RAD_E_SHAPE;
+        if (!o.v.codes->data || !o.v.mad->data) return RAD_E_INVAL;
+        const uint32_t* ab = (const uint32_t*)o.v.mad->data;
+        o.coeff[0] = ab[0];
+        o.coeff[1] = ab[1];
+        int8_t* d = (int8_t*)dst;
+        par_for(o.g.N, 64, [&](long long lo, long long hi) {
+            for (long long r = lo; r < hi; ++r) dense_decode_row(o, r, d + r * o.g.K);
+        });
+        return RAD_OK;
+    }
+    if (dst_bytes != o.g.N * o.nkb * 2) return RAD_E_SHAPE;
+    if (!o.v.scale->data || (o.v.colf && !o.v.colf->data)) return RAD_E_INVAL;
+    uint16_t* d = (uint16_t*)dst;
+    const Form& f = o.f;
+    for (long long r = 0; r < o.g.N; ++r) {
+        if (f.scale == kBf16) {
+            std::memcpy(d + r * o.nkb, r2d_enc::row(*o.v.scale, r), (size_t)(o.nkb * 2));
+            continue;
+        }
+        const float rs = *(const float*)r2d_enc::row(*o.v.scale, r);
+        for (long long kb = 0; kb < o.nkb; ++kb) {
+            const float cf = o.v.colf ? ((const float*)o.v.colf->data)[kb] : 1.0f;
+            rad_store_f32(d, RAD_BF16, r * o.nkb + kb, rs * cf);
+        }
+    }
+    return RAD_OK;
+}

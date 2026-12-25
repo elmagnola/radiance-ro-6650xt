@@ -35,6 +35,8 @@ endif()
 set(R2D_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gemm_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gemm_i8a8h.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gemm_i8_gated.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_mtp.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gemm_bias_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_gemm.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_i8.hip
@@ -62,6 +64,7 @@ set(R2D_DECL_SRCS
   r2d_layout.cpp
   r2d_layout_i8.cpp
   r2d_iqr_layout.cpp
+  r2d_mtp_layout.cpp
   r2d_w4nl_layout.cpp
 )
 

@@ -79,6 +79,37 @@ int r2d_shape_gemm_i8a8h(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R2D_PICK(list);
 }
 
+/* mtp_enter: h [M, hc*n], e [M, n], f32 gains w_h [hc*n] and w_e [n], fc_h/fc_e [n, n],
+ * x [M, hc*n]. The fc weights are stored as E4M3 by the layout hook. */
+int r2d_shape_mtp_enter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const uint32_t D = act_dt(p, n_p);
+    if (M <= 0 || n <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, hc * n), opd(D, M, n),
+                                opd((uint32_t)RAD_F32, hc * n), opd((uint32_t)RAD_F32, n),
+                                opd(D, n, n), opd(D, n, n), opd(D, M, hc * n) };
+    R2D_PICK(list);
+}
+
+/* gemm_nt_q_gated: [a, a_scale, b, b_scale, q, scale, out_bf16?]. N is the gate_up weight's rows,
+ * twice the fused width; the outputs are the rotated int8 codes and per-group f32 scales of n. */
+int r2d_shape_gemm_nt_q_gated(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    const int64_t group = gi(p, n_p, "group", 128);
+    if (M <= 0 || N <= 0 || K <= 0 || group <= 0 || (N & 1) || (N % 256) || (K % group))
+        return RAD_E_UNSUPPORTED;
+    const int64_t n = N / 2, ng = K / group, ngrp = n / group;
+    if (n <= 0 || ngrp <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd((uint32_t)RAD_I8, M, K),
+                                opd((uint32_t)RAD_F32, M, ng),
+                                opd((uint32_t)RAD_I8, N, K),
+                                opd((uint32_t)RAD_BF16, N, ng),
+                                opd((uint32_t)RAD_I8, M, n),
+                                opd((uint32_t)RAD_F32, M, ngrp),
+                                opd((uint32_t)RAD_BF16, M, n) };
+    R2D_PICK(list);
+}
+
 /* moe_gemm_q's: the activation's codes and their scale, both parity tables of expert codes with
  * their scale planes, the sort's two tables and the output, in the schema's order and at libref's
  * description of them (ref_shapes.cpp) so one fixture covers the op in either library. The weight
