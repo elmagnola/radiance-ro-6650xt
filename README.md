@@ -4,22 +4,7 @@ Radiance engine specifically tailored to RDNA2 and the 6650XT. Qwen4-35B-A3B on 
 
 Built by Deepseek v4.1 Flash 1214 and Sol6.2 Pro.
 
-Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/v1/classify`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
-
-**Hardware support:**
-- **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
-- **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
-- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): `libr2d` (wave32 VALU; the family has no matrix cores). This fork adds the RDNA2 dense-IQR, MoE and MTP rows needed for Qwen4-35B-A3B on an 8 GiB RX 6650 XT; see [RDNA2 / RX 6650 XT notes](#rdna2--rx-6650-xt-notes).
-- **AMD RDNA3.5** (Strix Point `gfx1150`, Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
-- **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
-- **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
-- **Shared GPU fallback**: `libgeneric` supplies hardware-neutral HIP kernels behind every GPU kernel library.
-- **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
-
 ## RDNA2 / RX 6650 XT notes
-
-This fork carries the changes needed to serve Qwen4-35B-A3B IQ4R-V4 and its native MTP head on an
-8 GiB RDNA2 card, validated on an RX 6650 XT (`gfx1032`).
 
 - `libr2d/r2d_iqr_dec.h` + `libr2d/r2d_moe_iqr.hip`: the 4-bit IQR trellis MoE decode uses a
   branch-free `v_alignbit_b32` state extractor, and the single-token (`MT=1`) launch covers the
@@ -89,6 +74,21 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 ```
 
 ---
+
+## Radiance Notes
+
+Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/v1/classify`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
+
+**Hardware support:**
+- **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
+- **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
+- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): `libr2d` (wave32 VALU; the family has no matrix cores). This fork adds the RDNA2 dense-IQR, MoE and MTP rows needed for Qwen4-35B-A3B on an 8 GiB RX 6650 XT; see [RDNA2 / RX 6650 XT notes](#rdna2--rx-6650-xt-notes).
+- **AMD RDNA3.5** (Strix Point `gfx1150`, Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
+- **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
+- **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
+- **Shared GPU fallback**: `libgeneric` supplies hardware-neutral HIP kernels behind every GPU kernel library.
+- **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
+
 
 ## Build from Source
 
