@@ -124,9 +124,16 @@ __global__ __launch_bounds__(kSegThreads) void moe_i8_seg_kernel(
     constexpr int kRowW    = kGRP / 4;                  /* dwords of a staged row */
 
     uint32_t e = 0, r0 = 0, re = 0;
-    if (!moe_tile_of((uint32_t)blockIdx.x, off, (uint32_t)n_expert, (uint32_t)T, (uint32_t)MT,
-                     &e, &r0, &re))
+    /* At height one the tile index is the sorted row itself: a binary search, not the scan over
+     * every expert -- the scan costs a 64-bit divide an expert in every block of the grid. */
+    if constexpr (MT == 1) {
+        r0 = blockIdx.x;
+        re = r0 + 1;
+        if (!r2d_moe::moe_row_of(r0, off, (uint32_t)n_expert, &e)) return;
+    } else if (!moe_tile_of((uint32_t)blockIdx.x, off, (uint32_t)n_expert, (uint32_t)T, (uint32_t)MT,
+                            &e, &r0, &re)) {
         return;
+    }
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & (kWave - 1);
@@ -413,7 +420,9 @@ extern "C" int r2d_rad_moe_gemm_q_i8(const RadArgs* a, RadStream stream) {
     const int32_t  a_shift = (ag == 2 * kGRP) ? 1 : 0;
     const uint32_t parts_u = (uint32_t)parts;
     const long long ny = (N + kSlots - 1) / kSlots;
-    const long long nx = (T + (long long)mt - 1) / mt + n_expert + 1;
+    /* At height one the grid is the sorted rows and nothing else; the upper-bound grid with one
+     * block an expert is only needed where a run can be tiled. */
+    const long long nx = mt == 1 ? T : (T + (long long)mt - 1) / mt + n_expert + 1;
     if (ny > 65535LL || nx > 0x7fffffffLL) return R2D_NO(RAD_E_SHAPE);
     const dim3 grid((unsigned)nx, (unsigned)ny);
     const dim3 block((unsigned)kSegThreads);
