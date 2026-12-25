@@ -106,3 +106,45 @@ On one R9700 at tp 1, the IQ4R-V4 build decoded fastest with MTP depth 2. Mean d
 | Decode (tok/s) | 138 | 215 | 204 | 192 | 173 |
 
 Set `num-speculative-tokens: 2` for this model rather than leaving it at `auto`.
+
+## Serving on RDNA2 (RX 6650 XT, 8 GiB)
+
+The RDNA2 path (`libr2d`, gfx1032) serves the same IQ4R-V4 container and its MTP block on one 8 GiB
+card. The measured configuration is:
+
+```yaml
+memory:
+  gpu-headroom-mib: 256
+  host-headroom-mib: 4096
+  queue-reserve: 4
+models:
+  qwen4-35b-a3b-iq4r:
+    model: /path/to/qwen4-35b-a3b-iq4r-v4.rad
+    placement: expert_tiered
+    host-pool-mib: 15000
+    ngram-placement: disk
+    embedding-placement: ram
+    vision-tower-placement: ram
+    max-model-len: 120000
+    max-num-seqs: 4
+    max-num-batched-tokens: 4096
+    kv-cache-dtype: i8
+    prefix-cache-mib: 1024
+    checkpoint-slots: 16
+    num-speculative-tokens: 1
+    plugin-options:
+      qwen4exp_fp8:
+        mtp-draft-head-q2: "off"
+```
+
+On the RX 6650 XT, a 42-token prompt and 200-token reply decoded at **21.05 tok/s** with MTP off
+(up from 2.27 tok/s before the RDNA2 kernel changes), **23.5 tok/s** with MTP depth 1, and
+**25.4 tok/s** on a 512-token run. MTP output was byte-identical to the no-MTP run. Depth 2 was
+slower than depth 1 on this card. Startup used about 7.8 GiB of 8.18 GiB VRAM and left about
+5.4 GiB host RAM available with the 4 GiB host headroom; `host-pool-mib: 15000` is needed to keep
+the MTP layer's experts in the pinned host pool rather than falling back to disk.
+
+The RDNA2 kernel additions are in `libr2d`: the compact `MT=1` IQR MoE launch, the branch-free
+U4/L16 trellis state extraction, dense IQR-to-int8 load-time decoding, the gated group-128 IQR
+GEMM, the E4M3 `mtp_enter` kernel and the anchor-state GDN `_had` row. See
+[`docs/KERNELS.md`](KERNELS.md) and the repository README for the file list and test command.

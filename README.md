@@ -7,12 +7,57 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 **Hardware support:**
 - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
 - **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
-- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): `libr2d` (wave32 VALU; the family has no matrix cores).
+- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): `libr2d` (wave32 VALU; the family has no matrix cores). This fork adds the RDNA2 dense-IQR, MoE and MTP rows needed for Qwen4-35B-A3B on an 8 GiB RX 6650 XT; see [RDNA2 / RX 6650 XT notes](#rdna2--rx-6650-xt-notes).
 - **AMD RDNA3.5** (Strix Point `gfx1150`, Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
 - **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
 - **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
 - **Shared GPU fallback**: `libgeneric` supplies hardware-neutral HIP kernels behind every GPU kernel library.
 - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
+
+## RDNA2 / RX 6650 XT notes
+
+This fork carries the changes needed to serve Qwen4-35B-A3B IQ4R-V4 and its native MTP head on an
+8 GiB RDNA2 card, validated on an RX 6650 XT (`gfx1032`).
+
+- `libr2d/r2d_iqr_dec.h` + `libr2d/r2d_moe_iqr.hip`: the 4-bit IQR trellis MoE decode uses a
+  branch-free `v_alignbit_b32` state extractor, and the single-token (`MT=1`) launch covers the
+  sorted rows directly and binary-searches the expert offsets instead of launching an empty tile
+  for every expert. The other built trellis forms keep the generic read path.
+- `libr2d/r2d_iqr_layout.cpp`: dense IQR trellis linears (the trunk's `attn_qg`/`ssm_inz` and the
+  MTP layer's linears) are decoded at load into the existing group-128 int8 grid, with bf16 block
+  scales; no dense IQR GEMM row is needed.
+- `libr2d/r2d_gemm_i8_gated.hip`: `gemm_nt_q_gated` at group 128 for the MTP block's shared-expert
+  gate/up projection, with silu, FWHT-128 rotation and int8 group quantisation in the epilogue.
+- `libr2d/r2d_mtp.hip` + `libr2d/r2d_mtp_layout.cpp`: `mtp_enter` for E4M3 `fc_hidden`/`fc_embedding`
+  rows with f32 128-column scales, using software E4M3FN decode because gfx1032 has no FP8
+  conversion instruction. `r2d_rows.cpp` also adds the `anchor`-state GDN `_had` row at group 128.
+- `libr2d/r2d_codecs.h` + `libr2d/r2d_tile64.h`: `_Float16` operands for ROCm 10.2's `fdot2`.
+
+Measured on one RX 6650 XT (8 GiB) with the 39.8 GiB Qwen4-35B-A3B IQ4R-V4 container, 120,000-token
+context, i8 KV, tiered experts, `host-pool-mib: 15000`, `gpu-headroom-mib: 256` and
+`num-speculative-tokens: 1`:
+
+- Decode improved from 2.27 tok/s to **21.05 tok/s** on the 200-token check with MTP off; with MTP
+  depth 1 it reached **23.5 tok/s** on the same prompt and **25.4 tok/s** on a 512-token sustained
+  run, with byte-identical output to the no-MTP run.
+- VRAM use is about 7.8 GiB of 8.18 GiB, and host RAM leaves about 5.4 GiB available at startup
+  (with 4 GiB configured headroom). MTP depth 2 was slower than depth 1 on this card.
+- The MTP draft head uses the full `lm_head`
+  (`plugin-options: {qwen4exp_fp8: {mtp-draft-head-q2: off}}`) because the 2-bit `w2a8` draft head
+  has no RDNA2 row.
+
+Build for `gfx1032`:
+
+```sh
+cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS=gfx1032 -DRAD_WITH_HIP=ON
+cmake --build build -j12 --target radiance rad-info libr2d libgeneric libavx libref libquant qwen4exp_fp8 spechub
+ctest --test-dir build -R '^r2d_moe_device_test_card$' --output-on-failure
+export RADIANCE_HOME=$PWD/build/radiance_home
+```
+
+The RDNA2 rows are not RX 6650 XT-only; `libr2d` builds for other `gfx103x` targets too. See
+[`docs/QWEN4-35B.md`](docs/QWEN4-35B.md) for the serving config and
+[`docs/KERNELS.md`](docs/KERNELS.md) for the new rows.
 
 Support development on [Patreon](https://patreon.com/StillDeadCode). Release notes and changelogs are published at [radiance.stilldeadco.de/changelog](https://radiance.stilldeadco.de/changelog/).
 

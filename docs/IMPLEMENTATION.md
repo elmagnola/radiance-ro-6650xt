@@ -41,7 +41,9 @@ libref/           every op, naively and correctly, host domain: the oracle and l
 libgeneric/       hardware-neutral HIP kernels (^gfx) loaded behind every GPU kernel library
 libr4d/           the RDNA4 (gfx12xx) kernel library: kernels, rows, layouts, fusion claims
 libr3d/           the RDNA3 (gfx11xx) kernel library (shares common wave32/gfx11 units with libhalo)
-libr2d/           the RDNA2 (gfx103x) wave32 VALU kernel library
+libr2d/           the RDNA2 (gfx103x) wave32 VALU kernel library, including the dense IQR
+                  load-time layout, compact MT=1 IQR MoE, gated group-128 GEMM, E4M3
+                  mtp_enter and anchor GDN rows (docs/KERNELS.md, docs/QWEN4-35B.md)
 libhalo/          the RDNA3.5 / Strix Halo (^gfx115) WMMA kernel library
 libv20/           the Vega 20 / MI60 (^gfx906) kernel library (opt-in via RAD_GPU_TARGETS)
 libcdna/          the CDNA1 / MI100 (^gfx908) MFMA kernel library (opt-in via RAD_GPU_TARGETS)

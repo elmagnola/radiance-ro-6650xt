@@ -71,3 +71,33 @@ On an R9700 (u3 container, TP1, 300 positions of fiction) that gave:
 That is rounding, not a defect. Against libref, libr4d's own `hc_read_e4m3` and `hc_write_read_e4m3` miss by the same amount as libgeneric's (rel_l2 1.1e-2 and 1.3e-2 on the e4m3/int8 twin codes, where a one-step code flip is expected; 2.1e-3 and 2.5e-3 on the bf16 outputs).
 
 For decode shapes, `gen_hc_read*` / `gen_hc_write_read*` (up to 32 rows) split into four matrix-shaped launches, and `gen_moe_gemm_iqr` (fewer sorted rows than experts) assigns one sorted row per workgroup. For prefill shapes, `gen_hc_read*` shares each mixing-matrix load across 16 rows and `gen_moe_gemm_iqr` uses a register-tiled 32-row x 128-column kernel (`moe_iqr_tiled_kernel`) that decodes weight tiles into LDS once per expert run.
+
+### RDNA2 (`libr2d`) IQR and MTP rows
+
+This fork adds the RDNA2 rows needed to serve Qwen4-35B-A3B IQ4R-V4 and its MTP block on an
+RX 6650 XT (`gfx1032`):
+
+- `r2d_moe_gemm_q_iqr` (`moe_gemm_q`, `i8a8h` IQR trellis): the `MT=1` decode launch covers exactly
+  the sorted rows and binary-searches the monotone expert offsets, so an 8-route decode step no
+  longer launches an empty tile per expert. The 4-bit, L=16 decode path in `r2d_iqr_dec.h` reads
+  fixed dword pairs and uses `v_alignbit_b32` for the state window; the other built forms keep the
+  generic extractor. `r2d_moe_device_test.cpp` checks all six forms against the scalar definition
+  and covers the `MT=1` empty-run and skipped-prefix cases.
+- `r2d_gemm_i8a8h_g128` (`gemm_nt_q`) with `r2d_rad_layout_iqr_i8` / `r2d_rad_relayout_iqr_i8`:
+  dense 5-bit IQR trellis linears (the trunk's `attn_qg`/`ssm_inz` and the MTP layer's dense
+  linears) are decoded at load into the group-128 int8 grid with bf16 block scales, so the
+  existing wave32 VALU row reads them without a new dense IQR GEMM.
+- `r2d_gemm_i8a8h_gated_g128` (`gemm_nt_q_gated`, group 128): the MTP block's shared-expert
+  gate/up projection with silu, FWHT-128 and per-128 int8 quantisation in the epilogue, sharing
+  the dense IQR layout hook.
+- `r2d_mtp_enter_e4m3` (`mtp_enter`) with `r2d_rad_layout_mtp_e4m3`: E4M3FN `fc_hidden` and
+  `fc_embedding` rows with f32 128-column scales. gfx1032 has no FP8 conversion instruction, so
+  the kernel decodes E4M3FN arithmetically; the grouped norms are computed once per row into
+  scratch and the VALU tile reuses `fc_e` across the `hc` streams.
+- `r2d_gdn_conv_recurrent_update_had_k128_v128_anchor`: the `anchor` state form of the GDN
+  convolution/recurrent fold with the group-128 rotated int8 epilogue used by the MTP verify pass.
+
+Verified on the card with `ctest --test-dir build -R '^r2d_moe_device_test_card$' --output-on-failure`.
+For Qwen4-35B-A3B IQ4R-V4 on an RX 6650 XT this took decode from 2.27 to 21.05 tok/s without MTP,
+and to 23.5 tok/s (200-token check) / 25.4 tok/s (512-token run) with MTP depth 1; see
+[`docs/QWEN4-35B.md`](QWEN4-35B.md).

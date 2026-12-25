@@ -24,6 +24,13 @@ rotated int8 activations on the `i8a8h` trunk:
 The embedding and the head decode the same forms, unrotated. The arithmetic is the int8 grid's
 for every form: a narrower code changes the bytes read, not the values multiplied.
 
+On RDNA2 (`libr2d`), dense IQR trellis linears are decoded at load into the group-128 int8 grid
+(`r2d_rad_layout_iqr_i8`, with bf16 block scales), while routed 4-bit experts are decoded on the
+fly in `r2d_moe_iqr.hip`; the `MT=1` MoE launch covers only the sorted rows and the U4/L16 state
+extractor is branch-free. The MTP layer uses the same dense layout hook, plus a group-128 gated
+GEMM and an E4M3 `mtp_enter`; see [`docs/KERNELS.md`](KERNELS.md) and
+[`docs/QWEN4-35B.md`](QWEN4-35B.md).
+
 ## IQ8R at one scale a 256 of K
 
 `data/recipes/q38-27b-iq8r.recipe` is the int8 trunk, at block fp8's size. It keeps IQ8R's
