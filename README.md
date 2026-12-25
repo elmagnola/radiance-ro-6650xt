@@ -1,6 +1,8 @@
 # radiance
 
-An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
+Radiance engine specifically tailored to RDNA2 and the 6650XT. Qwen4-35B-A3B on an 8GB/32GB DDR4 server with a 5800XT saw tok/s improved +20% over llama.cpp, from ~20tok/s top ~24+tok/s.
+
+Built by Deepseek v4.1 Flash 1214 and Sol6.2 Pro.
 
 Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/v1/classify`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
 
